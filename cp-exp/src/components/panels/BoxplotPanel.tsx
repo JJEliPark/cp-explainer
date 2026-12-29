@@ -1,10 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import ReactECharts from "echarts-for-react";
-import { GraphAdjacency } from "../../types";
 import Accordion from "../sub/Accordion";
 import axios from "axios";
 import Plot from "react-plotly.js";
 import { NodeData, EdgeData } from "../../types";
+import { API_BASE_URL } from "../../config";
 
 interface BoxplotProps {
   isDataUploaded: boolean;
@@ -20,41 +19,40 @@ interface BoxplotProps {
 
 const CentralityBox: React.FC<BoxplotProps> = ({
   isDataUploaded,
-  filename,
   graphData,
   threshold,
   method,
 }) => {
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [chartSize, setChartSize] = useState<number>(300); // Default size
-  const [isAccordionOpen, setIsAccordionOpen] = useState<boolean>(true); // 상태 추가
+  const [isAccordionOpen] = useState<boolean>(true);
   const containerRef = useRef<HTMLDivElement>(null);
   const [plotData, setPlotData] = useState<any>(null);
 
-  useEffect(() => {
-    updateData();
-  }, [isDataUploaded]);
   const updateData = async () => {
+    if (!isDataUploaded || !graphData.nodes.length) {
+      setLoading(false);
+      return;
+    }
     const data = { graphData, threshold };
     try {
+      setError(null);
       const response = await axios.post(
-        "http://localhost:8000/graph/centrality_box/",
-        data, // 데이터를 그대로 보냄
+        `${API_BASE_URL}/graph/centrality_box/`,
+        data,
         {
           headers: {
             "Content-Type": "application/json",
           },
         }
       );
-
-      const plot = JSON.parse(response.data); // 이미 JSON 데이터일 수 있음
+      const plot = JSON.parse(response.data);
       setPlotData(plot);
-      setLoading(false);
     } catch (err) {
-      console.error(err); // 에러 로그 출력
-      setError("Failed to load heatmap.");
+      console.error(err);
+      setError("Failed to load boxplot.");
     } finally {
+      setLoading(false);
     }
   };
 
@@ -62,6 +60,15 @@ const CentralityBox: React.FC<BoxplotProps> = ({
     updateData();
   }, [graphData, method, threshold, isAccordionOpen, isDataUploaded]);
 
+  if (!isDataUploaded) {
+    return (
+      <Accordion title="Closeness Centrality Boxplot" isOpen={isAccordionOpen}>
+        <p style={{ color: "#666", fontSize: "13px" }}>
+          Import or load a graph dataset to view closeness centrality.
+        </p>
+      </Accordion>
+    );
+  }
   if (loading) return <div>Loading...</div>;
   if (error) return <div>{error}</div>;
 
@@ -76,8 +83,8 @@ const CentralityBox: React.FC<BoxplotProps> = ({
           display: "flex",
           justifyContent: "center",
           alignItems: "center",
-          width: "100%", // 초기 너비 설정
-          height: "300px", // 초기 높이 설정
+          width: "100%",
+          height: "300px",
         }}
       >
         {plotData ? (

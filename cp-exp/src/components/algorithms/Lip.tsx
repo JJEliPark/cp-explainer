@@ -3,7 +3,6 @@ import { useSigma } from "@react-sigma/core";
 import "katex/dist/katex.min.css";
 import { InlineMath, BlockMath } from "react-katex"; // LaTeX 수식 표시를 위한 라이브러리
 import { NodeData, EdgeData } from "../../types";
-import axios from "axios";
 import {
   fetchMetricData,
   updateGraphMetric,

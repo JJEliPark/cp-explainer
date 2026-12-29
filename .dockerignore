@@ -1,0 +1,15 @@
+.git
+.gitignore
+.DS_Store
+README.md
+graph.png
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.nbc
+**/*.nbi
+app/uploaded_files
+app/json_outputs
+app/dataset
+cp-exp/node_modules
+cp-exp/build

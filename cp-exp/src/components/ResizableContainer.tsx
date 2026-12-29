@@ -14,6 +14,7 @@ import axios from "axios";
 import Spinner from "./sub/Spinner"; // Add a Spinner component or library
 import { NodeData, EdgeData } from "../types";
 import Tooltips from "./toolTips";
+import { API_BASE_URL } from "../config";
 
 const ResizableContainer: React.FC = () => {
   const [leftWidthPercentage, setLeftWidthPercentage] = useState<number>(75);
@@ -40,6 +41,7 @@ const ResizableContainer: React.FC = () => {
   const [isExportModalOpen, setExportModalOpen] = useState(false);
   const [isTooltipModalOpen, setIsTooltipModalOpen] = useState(false);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [activeFilename, setActiveFilename] = useState<string | null>(null);
   const [isDataUploaded, setIsDataUploaded] = useState<boolean>(false);
   const [isMethodChanged, setIsMethodChanged] = useState<boolean>(false);
   const [threshold, setThreshold] = useState<number>(0.5); // State for threshold
@@ -79,28 +81,45 @@ const ResizableContainer: React.FC = () => {
     setConnectionProbabilities(data);
   };
 
-  const [isSampleData, setIsSampleData] = useState(false); // 샘플 데이터 여부 상태
+  const handleLoadSampleData = async (sampleFilename: string) => {
+    setIsProcessing(true);
+    setIsDataUploaded(false);
+    setIsMethodChanged(false);
+    setSelectedMethod(null);
+    setUploadedFile(null);
 
-  const handleLoadSampleData = () => {
-    setIsSampleData(true); // 샘플 데이터 플래그 활성화
-    setIsUploadModalOpen(true); // 모달 열기
+    try {
+      await axios.post(`${API_BASE_URL}/load-sample/`, {
+        filename: sampleFilename,
+      });
+      setActiveFilename(sampleFilename);
+      setIsDataUploaded(true);
+    } catch (error) {
+      console.error("Failed to load sample data:", error);
+      alert("Failed to load sample dataset.");
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   // 파일 업로드 완료 시 호출될 함수
   const handleFileUpload = async (file: File) => {
     setUploadedFile(file);
+    setActiveFilename(file.name);
     setIsDataUploaded(false);
+    setIsMethodChanged(false);
+    setSelectedMethod(null);
 
     const filename = file.name;
     console.log(filename);
     try {
       const graphOverviewResponse = await axios.get(
-        `http://localhost:8000/graph/overview?filename=${filename}`
+        `${API_BASE_URL}/graph/overview/?filename=${encodeURIComponent(filename)}`
       );
       const graphOverviewPath = graphOverviewResponse.data.filepath;
 
       const nodeEdgeResponse = await axios.get(
-        `http://localhost:8000/graph/node-edge?filename=${filename}`
+        `${API_BASE_URL}/graph/node-edge/?filename=${encodeURIComponent(filename)}`
       );
       const nodeEdgePath = nodeEdgeResponse.data.filepath;
 
@@ -122,19 +141,19 @@ const ResizableContainer: React.FC = () => {
     setIsProcessing(true); // Show spinner
     setIsMethodChanged(false);
 
-    if (!uploadedFile) {
+    if (!activeFilename) {
       alert("파일이 업로드되지 않았습니다.");
       setIsProcessing(false); // Hide spinner if there's an error
       return;
     }
 
-    const filename = uploadedFile.name;
+    const filename = activeFilename;
     setSelectedMethod(method);
 
     try {
       // GET 요청으로 데이터 전달, parameters를 직렬화하여 전달
       const algorithmResponse = await axios.get(
-        `http://localhost:8000/graph/algorithm`,
+        `${API_BASE_URL}/graph/algorithm`,
         {
           params: {
             filename,
@@ -300,6 +319,7 @@ const ResizableContainer: React.FC = () => {
           graphData={graphData}
           setGraphData={setGraphData}
           closenessCentralityAvg={closenessCentralityAvg}
+          onLoadSample={handleLoadSampleData}
         />
       </div>
 
@@ -448,7 +468,7 @@ const ResizableContainer: React.FC = () => {
             <div style={{ flexShrink: 0 }}>
               <AdjacencyMatrix
                 isDataUploaded={isDataUploaded}
-                filename={uploadedFile?.name}
+                filename={activeFilename ?? undefined}
                 graphData={graphData}
                 threshold={threshold}
                 method={selectedMethod}
@@ -459,7 +479,7 @@ const ResizableContainer: React.FC = () => {
             <div style={{ flexShrink: 0 }}>
               <CentralityBox
                 isDataUploaded={isDataUploaded}
-                filename={uploadedFile?.name}
+                filename={activeFilename ?? undefined}
                 graphData={graphData}
                 threshold={threshold}
                 method={selectedMethod}

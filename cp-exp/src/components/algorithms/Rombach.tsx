@@ -3,7 +3,6 @@ import { useSigma } from "@react-sigma/core";
 import "katex/dist/katex.min.css";
 import { InlineMath, BlockMath } from "react-katex"; // LaTeX 수식 표시를 위한 라이브러리
 import { NodeData, EdgeData } from "../../types";
-import axios from "axios";
 import {
   fetchMetricData,
   updateGraphMetric,
@@ -102,7 +101,8 @@ const Rombach: FC<RombachProps> = ({
       </h1>
       <h2 style={{ marginTop: 0, marginBottom: 0 }}>
         <i style={{ cursor: "pointer" }} onClick={toggleModal}>
-          R<sub>gamma</sub>: {metric?.R_gamma.toFixed(4) || "N/A"}
+          R<sub>gamma</sub>:{" "}
+          {metric?.R_gamma !== undefined ? Number(metric.R_gamma).toFixed(4) : "N/A"}
         </i>
       </h2>
       <h2 style={{ marginTop: 0, marginBottom: 0 }}>

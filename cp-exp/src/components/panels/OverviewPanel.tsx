@@ -5,6 +5,7 @@ import OverviewItem from "../sub/OverviewItem";
 import Tooltip from "../sub/Tooltip";
 import styled from "styled-components";
 import axios from "axios";
+import { API_BASE_URL } from "../../config";
 
 interface OverviewPanelProps {
   isDataUploaded: boolean;
@@ -47,7 +48,7 @@ const OverviewPanel: React.FC<OverviewPanelProps> = ({
     const fetchData = async () => {
       try {
         const res = await axios.get(
-          "http://localhost:8000/graph/overview-json/"
+          `${API_BASE_URL}/graph/overview-json/`
         );
         const dataset: Overview = res.data; // Convert data to Overview type
         setGraphData(dataset);

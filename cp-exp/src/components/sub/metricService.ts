@@ -1,5 +1,6 @@
 import axios from "axios";
 import { NodeData, EdgeData } from "../../types"; // Import types as needed
+import { API_BASE_URL } from "../../config";
 
 // Function to create graph data from the graph object
 export const createGraphData = (graph: any) => {
@@ -65,7 +66,7 @@ export const updateGraphMetric = async (
   // Upload graph data to the server
   try {
     const response = await axios.post(
-      "http://localhost:8000/uploadCurrent/",
+      `${API_BASE_URL}/uploadCurrent/`,
       data,
       {
         headers: {
@@ -82,6 +83,6 @@ export const updateGraphMetric = async (
 
 // Function to fetch the metric data from the server
 export const fetchMetricData = async () => {
-  const response = await axios.get("http://localhost:8000/graph/metric-file/");
+  const response = await axios.get(`${API_BASE_URL}/graph/metric-file/`);
   return response.data;
 };

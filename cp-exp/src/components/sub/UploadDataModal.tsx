@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import axios from "axios";
 import styled from "styled-components";
+import { API_BASE_URL } from "../../config";
 
 interface UploadDataModalProps {
   isOpen: boolean;
@@ -31,7 +32,7 @@ const UploadDataModal: React.FC<UploadDataModalProps> = ({
 
     try {
       const response = await axios.post(
-        "http://localhost:8000/uploadfile/",
+        `${API_BASE_URL}/uploadfile/`,
         formData,
         {
           headers: {
@@ -141,14 +142,6 @@ const UploadDataModal: React.FC<UploadDataModalProps> = ({
           </a>
           ,{" "}
           <a
-            href="https://networkx.org/documentation/stable/reference/readwrite/yaml.html"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            .yaml
-          </a>
-          ,{" "}
-          <a
             href="https://networkx.org/documentation/stable/reference/readwrite/graph6.html"
             target="_blank"
             rel="noopener noreferrer"
@@ -162,14 +155,6 @@ const UploadDataModal: React.FC<UploadDataModalProps> = ({
             rel="noopener noreferrer"
           >
             .sparse6
-          </a>
-          ,{" "}
-          <a
-            href="https://networkx.org/documentation/stable/reference/readwrite/gpickle.html"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            .gpickle
           </a>
           ,{" "}
           <a

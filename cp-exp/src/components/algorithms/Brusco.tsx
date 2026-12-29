@@ -1,7 +1,6 @@
 import { FC, useState, useEffect } from "react";
 import "katex/dist/katex.min.css";
 import { InlineMath, BlockMath } from "react-katex"; // LaTeX 수식 표시를 위한 라이브러리
-import axios from "axios";
 import { NodeData, EdgeData } from "../../types";
 import {
   fetchMetricData,

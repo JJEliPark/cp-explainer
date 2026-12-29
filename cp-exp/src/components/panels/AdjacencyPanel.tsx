@@ -1,10 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import ReactECharts from "echarts-for-react";
-import { GraphAdjacency } from "../../types";
 import Accordion from "../sub/Accordion";
 import axios from "axios";
 import Plot from "react-plotly.js";
 import { NodeData, EdgeData } from "../../types";
+import { API_BASE_URL } from "../../config";
 
 interface AdjacencyProps {
   isDataUploaded: boolean;
@@ -25,65 +24,72 @@ const AdjacencyMatrixHeatmap: React.FC<AdjacencyProps> = ({
   threshold,
   method,
 }) => {
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [chartSize, setChartSize] = useState<number>(300); // Default size
-  const [isAccordionOpen, setIsAccordionOpen] = useState<boolean>(true); // 상태 추가
+  const [isAccordionOpen] = useState<boolean>(true);
   const containerRef = useRef<HTMLDivElement>(null);
   const [plotData, setPlotData] = useState<any>(null);
 
   const fetchData = async () => {
+    if (!isDataUploaded || !filename) {
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
+      setError(null);
       const res = await axios.get(
-        `http://localhost:8000/graph/adjacency-init/?filename=${filename}`
+        `${API_BASE_URL}/graph/adjacency-init/?filename=${encodeURIComponent(filename)}`
       );
-
       const plot = JSON.parse(res.data);
-
       setPlotData(plot);
     } catch (err) {
+      console.error(err);
       setError("Failed to load heatmap.");
     } finally {
       setLoading(false);
     }
   };
 
-  // 컴포넌트가 처음 마운트될 때 및 데이터 업로드 상태가 변경될 때마다 데이터를 가져옴
-  useEffect(() => {
-    fetchData();
-  }, [isDataUploaded]);
-
   const updateData = async () => {
+    if (!isDataUploaded || !graphData.nodes.length) return;
     const data = { graphData, threshold };
     try {
+      setError(null);
       const response = await axios.post(
-        "http://localhost:8000/graph/adjacency-update/",
-        data, // 데이터를 그대로 보냄
+        `${API_BASE_URL}/graph/adjacency-update/`,
+        data,
         {
           headers: {
             "Content-Type": "application/json",
           },
         }
       );
-
-      const plot = JSON.parse(response.data); // 이미 JSON 데이터일 수 있음
+      const plot = JSON.parse(response.data);
       setPlotData(plot);
     } catch (err) {
-      console.error(err); // 에러 로그 출력
+      console.error(err);
       setError("Failed to load heatmap.");
-    } finally {
     }
   };
 
   useEffect(() => {
     fetchData();
-  }, [isDataUploaded]);
+  }, [isDataUploaded, filename]);
 
   useEffect(() => {
     updateData();
   }, [graphData, method, threshold, isAccordionOpen]);
 
+  if (!isDataUploaded) {
+    return (
+      <Accordion title="Adjacency Matrix Heatmap" isOpen={isAccordionOpen}>
+        <p style={{ color: "#666", fontSize: "13px" }}>
+          Import or load a graph dataset to view the adjacency matrix.
+        </p>
+      </Accordion>
+    );
+  }
   if (loading) return <div>Loading...</div>;
   if (error) return <div>{error}</div>;
 
@@ -108,8 +114,8 @@ const AdjacencyMatrixHeatmap: React.FC<AdjacencyProps> = ({
           display: "flex",
           justifyContent: "center",
           alignItems: "center",
-          width: "100%", // 초기 너비 설정
-          height: "300px", // 초기 높이 설정
+          width: "100%",
+          height: "300px",
         }}
       >
         {plotData ? (

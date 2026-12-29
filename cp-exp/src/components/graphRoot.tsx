@@ -26,6 +26,7 @@ import SearchField from "./sigma/searchField";
 import { Attributes } from "graphology-types";
 import CPMetric from "./sigma/CPMetricDisplay";
 import axios from "axios";
+import { API_BASE_URL } from "../config";
 import ConnectionProbabilityCalculator from "./sub/ConnectProbCal";
 import GraphThresholdUpdater from "./sigma/graphThresholdUpdater";
 import GraphCPApplier from "./sigma/graphCPApplier";
@@ -68,6 +69,7 @@ interface RootProps {
   onThresholdChange: (threshold: number) => void; // New callback to pass threshold to the parent of Root
   threshold: number; // Receive the threshold from the parent
   closenessCentralityAvg: number | null;
+  onLoadSample?: (filename: string) => void;
 }
 
 const NodeBorderCustomProgram = createNodeBorderProgram({
@@ -104,6 +106,7 @@ const Root: FC<RootProps> = ({
   graphData,
   setGraphData,
   closenessCentralityAvg,
+  onLoadSample,
 }) => {
   const [showContents, setShowContents] = useState(false);
   const [dataReady, setDataReady] = useState(false);
@@ -112,6 +115,37 @@ const Root: FC<RootProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [nodeHSL, setNodeHSL] = useState({ h: 197, s: 71, l: 73 }); // Store node color HSL
   const [edgeHSL, setEdgeHSL] = useState({ h: 0, s: 0, l: 0 }); // Store edge color HSL
+  const [sampleList, setSampleList] = useState<
+    Array<{ filename: string; label: string }>
+  >([
+    { filename: "LesMiserables.gexf", label: "Les Misérables (GEXF)" },
+    {
+      filename: "barabasi_albert_graph.gexf",
+      label: "Barabási–Albert Graph (GEXF)",
+    },
+    {
+      filename: "starwars-networkx-formatted.json",
+      label: "Star Wars Network (JSON)",
+    },
+    { filename: "airlines.graphml", label: "Airlines Network (GraphML)" },
+  ]);
+  const [selectedSample, setSelectedSample] =
+    useState<string>("LesMiserables.gexf");
+
+  useEffect(() => {
+    axios
+      .get(`${API_BASE_URL}/samples/`)
+      .then((res) => {
+        const samples = res.data?.samples;
+        if (Array.isArray(samples) && samples.length > 0) {
+          setSampleList(samples);
+          setSelectedSample(samples[0].filename);
+        }
+      })
+      .catch(() => {
+        // Keep built-in fallback list
+      });
+  }, []);
 
   const method = methods;
   const sigmaSettings: Partial<Settings> = useMemo(
@@ -142,7 +176,7 @@ const Root: FC<RootProps> = ({
     const fetchData = async () => {
       try {
         const res = await axios.get(
-          "http://localhost:8000/graph/node-edge-json/"
+          `${API_BASE_URL}/graph/node-edge-json/`
         );
         const dataset: Dataset = res.data;
         setDataset(dataset);
@@ -182,6 +216,53 @@ const Root: FC<RootProps> = ({
           Alternatively, you can use our sample data to explore the features of
           CP-Explainer.
         </p>
+        <br />
+        <div
+          style={{
+            display: "inline-flex",
+            flexWrap: "wrap",
+            gap: "0.75rem",
+            alignItems: "center",
+            justifyContent: "center",
+            marginBottom: "1rem",
+          }}
+        >
+          <select
+            value={selectedSample}
+            onChange={(e) => setSelectedSample(e.target.value)}
+            aria-label="Select sample dataset"
+            style={{
+              padding: "0.5rem 0.75rem",
+              borderRadius: "0.3rem",
+              border: "1px solid #ced4da",
+              fontSize: "0.95rem",
+              backgroundColor: "white",
+            }}
+          >
+            {sampleList.map((sample) => (
+              <option key={sample.filename} value={sample.filename}>
+                {sample.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => onLoadSample && onLoadSample(selectedSample)}
+            style={{
+              padding: "0.5rem 1.1rem",
+              backgroundColor: "#87ceeb",
+              color: "white",
+              border: "1px solid #6ab8d8",
+              borderRadius: "0.3rem",
+              cursor: "pointer",
+              fontSize: "0.95rem",
+              fontWeight: 600,
+              transition: "opacity 0.2s ease",
+            }}
+          >
+            Load Sample Data
+          </button>
+        </div>
         <br />
         <a
           href={sampleDataLink}

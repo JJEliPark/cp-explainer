@@ -1,3 +1,10 @@
 /app/dataset/*
 /app/json_outputs/*
 /app/uploaded_files/*
+**/__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+.DS_Store
+cp-exp/node_modules/
+cp-exp/build/

@@ -1,43 +1,65 @@
-from fastapi import FastAPI, UploadFile, File, HTTPException, Body
-from fastapi.responses import JSONResponse, FileResponse
-from fastapi.middleware.cors import CORSMiddleware
-from pathlib import Path
-import os
-import preprocess
-import numpy as np
+from collections import OrderedDict
 import json
-from typing import Optional,  List, Dict, Any
-from pydantic import BaseModel
-import networkx as nx
+import re
+import threading
 import traceback
-import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import networkx as nx
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import preprocess
 from algorithms.borgatti_everett import Borgatti_Everett
-from algorithms.rossa import Rossa
 from algorithms.brusco import Brusco
 from algorithms.holme import Holme
 from algorithms.lip import Lip
 from algorithms.low_rank_core import Low_Rank_Core
 from algorithms.minre import Minre
 from algorithms.rombach import Rombach
+from algorithms.rossa import Rossa
 from algorithms.silva import Silva
-
-from algorithms.km_config import KM_Config
-from algorithms.km_er import KM_ER
-from algorithms.icpa import ICPA
 
 
 app = FastAPI()
 
-# CORS 설정
+# CORS configuration (same-origin when served via FastAPI; allow localhost:3000 for local dev)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],  # React 앱이 실행되는 포트
+    allow_origins=["http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-stored_parameters = {}
+APP_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = APP_DIR / "uploaded_files"
+SAMPLE_DIR = APP_DIR / "sample_data"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
+
+MAX_SESSIONS = 50
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_sessions_lock = threading.Lock()
+_sessions: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+SAMPLE_LABELS: Dict[str, str] = {
+    "LesMiserables.gexf": "Les Misérables (GEXF)",
+    "barabasi_albert_graph.gexf": "Barabási–Albert Graph (GEXF)",
+    "starwars-networkx-formatted.json": "Star Wars Network (JSON)",
+    "airlines.graphml": "Airlines Network (GraphML)",
+}
+
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
 
 
 class NodeData(BaseModel):
@@ -47,580 +69,408 @@ class NodeData(BaseModel):
     x: float
     y: float
     degree: int
-    degree_centrality: float
-    betweenness_centrality: float
-    closeness_centrality: float
-    eigenvector_centrality: float
-    core_periphery: float
-    core_periphery_score: float
-    group: int
-    attributes: Dict[str, Any]
+    degree_centrality: Optional[float] = 0.0
+    betweenness_centrality: Optional[float] = 0.0
+    closeness_centrality: Optional[float] = 0.0
+    eigenvector_centrality: Optional[float] = 0.0
+    core_periphery: Optional[float] = 0.0
+    core_periphery_score: Optional[float] = 0.0
+    group: Optional[int] = 0
+    attributes: Dict[str, Any] = {}
+
 
 class EdgeData(BaseModel):
     source: str
     target: str
-    weight: float  # Ensure weight is a float
-    attributes: Dict[str, Any]
+    weight: float = 1.0
+    attributes: Dict[str, Any] = {}
+
 
 class GraphData(BaseModel):
     nodes: List[NodeData]
     edges: List[EdgeData]
     core_indices: List[int]
 
+
 class GraphWithMethod(BaseModel):
     graphData: GraphData
-    method: str  # Ensure method is a string
-
-
-
-class AlgorithmRequest(BaseModel):
-    filename: str
     method: str
-    parameters: Dict[str, str]
 
-# 업로드된 파일을 저장할 디렉터리 설정
-UPLOAD_DIR = Path("uploaded_files")
-JSON_DIR = Path("json_outputs")
-OVERVIEW_FILE = JSON_DIR / "overview.json"
-NODEFILE = JSON_DIR / "node_edge.json"
-ADJFILE = JSON_DIR / "adjacency.json"
-METFILE = JSON_DIR / "metric.json"
 
-# 디렉터리가 없으면 생성
-if not UPLOAD_DIR.exists():
-    UPLOAD_DIR.mkdir(parents=True)
+class SampleRequest(BaseModel):
+    filename: str
 
-if not JSON_DIR.exists():
-    JSON_DIR.mkdir(parents=True)
 
-# GEXF 파일 업로드 및 분석 처리
-@app.post("/uploadfile/")
-async def upload_file(file: UploadFile):
+def _safe_filename(filename: str) -> str:
+    if not filename:
+        raise HTTPException(status_code=400, detail="Filename is required.")
+    if "/" in filename or "\\" in filename or "\x00" in filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    safe = Path(filename).name
+    if safe in ("", ".", "..") or safe != filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    return safe
+
+
+def _get_session_id(request: Request) -> str:
+    raw = request.headers.get("X-Session-Id") or request.query_params.get("session_id") or "default"
+    if _SESSION_ID_RE.match(raw):
+        return raw
+    return "default"
+
+
+def _get_session(session_id: str) -> Dict[str, Any]:
+    with _sessions_lock:
+        session = _sessions.get(session_id)
+        if session is None:
+            session = {
+                "filename": None,
+                "graph": None,
+                "overview": None,
+                "base_node_edge": None,
+                "node_edge": None,
+                "metric": None,
+                "parameters": {},
+            }
+            _sessions[session_id] = session
+            while len(_sessions) > MAX_SESSIONS:
+                _sessions.popitem(last=False)
+        else:
+            _sessions.move_to_end(session_id)
+        return session
+
+
+def _resolve_graph_file(session_id: str, filename: str) -> Path:
+    safe_name = _safe_filename(filename)
+    user_file = UPLOAD_DIR / session_id / safe_name
+    if user_file.exists():
+        return user_file
+    sample_file = SAMPLE_DIR / safe_name
+    if sample_file.exists():
+        return sample_file
+    raise HTTPException(status_code=404, detail="File not found")
+
+
+def _ensure_graph_loaded(session_id: str, filename: str, force_reload: bool = False) -> Dict[str, Any]:
+    safe_name = _safe_filename(filename)
+    session = _get_session(session_id)
+    if (
+        not force_reload
+        and session["filename"] == safe_name
+        and session["graph"] is not None
+        and session["overview"] is not None
+        and session["base_node_edge"] is not None
+    ):
+        return session
+
+    file_location = _resolve_graph_file(session_id, safe_name)
     try:
-        data = await file.read()
-        save_to = UPLOAD_DIR / file.filename
+        raw_graph = preprocess.load_graph(str(file_location))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load graph: {e}")
 
+    bundle = preprocess.compute_graph_bundle(raw_graph)
+    session["filename"] = safe_name
+    session["graph"] = bundle["graph"]
+    session["overview"] = bundle["overview"]
+    session["base_node_edge"] = bundle["base_node_edge"]
+    session["node_edge"] = bundle["base_node_edge"]
+    session["metric"] = None
+    return session
+
+
+def _build_nx_graph_from_payload(graph_data: Dict[str, Any], include_cp_score: bool = False) -> tuple[nx.Graph, List[float]]:
+    G = nx.Graph()
+    core_index: List[float] = []
+    for node in graph_data["nodes"]:
+        attrs: Dict[str, Any] = {
+            "label": node["label"],
+            "degree": node["degree"],
+            "degree_centrality": node.get("degree_centrality", 0.0),
+            "betweenness_centrality": node.get("betweenness_centrality", 0.0),
+            "closeness_centrality": node.get("closeness_centrality", 0.0),
+            "eigenvector_centrality": node.get("eigenvector_centrality", 0.0),
+            "core_periphery": node.get("core_periphery", 0.0),
+            "attributes": node.get("attributes", {}),
+            "pos": (node["x"], node["y"]),
+        }
+        if include_cp_score:
+            attrs["core_periphery_score"] = node.get("core_periphery_score", 0.0)
+        G.add_node(node["id"], **attrs)
+        core_index.append(float(node.get("core_periphery", 0.0)))
+
+    for edge in graph_data["edges"]:
+        G.add_edge(
+            edge["source"],
+            edge["target"],
+            weight=edge.get("weight", 1.0),
+            attributes=edge.get("attributes", {}),
+        )
+    return G, core_index
+
+
+@app.get("/samples/")
+def list_samples():
+    files = sorted(
+        f.name for f in SAMPLE_DIR.iterdir() if f.is_file() and not f.name.startswith("._")
+    )
+    return {
+        "samples": [
+            {"filename": name, "label": SAMPLE_LABELS.get(name, name)}
+            for name in files
+        ]
+    }
+
+
+@app.post("/load-sample/")
+def load_sample_data(payload: SampleRequest, request: Request):
+    session_id = _get_session_id(request)
+    safe_name = _safe_filename(payload.filename)
+    sample_file = SAMPLE_DIR / safe_name
+    if not sample_file.exists():
+        raise HTTPException(status_code=404, detail="Sample file not found")
+
+    _ensure_graph_loaded(session_id, safe_name, force_reload=True)
+    return JSONResponse(
+        content={"message": "Sample loaded successfully", "filename": safe_name}
+    )
+
+
+@app.post("/uploadfile/")
+async def upload_file(file: UploadFile, request: Request):
+    try:
+        session_id = _get_session_id(request)
+        safe_name = _safe_filename(file.filename or "")
+        session_upload_dir = UPLOAD_DIR / session_id
+        session_upload_dir.mkdir(parents=True, exist_ok=True)
+        save_to = session_upload_dir / safe_name
+
+        data = await file.read()
         with open(save_to, "wb") as f:
             f.write(data)
 
-        return JSONResponse(content={"message": "File uploaded successfully", "filename": file.filename})
-    
+        return JSONResponse(content={"message": "File uploaded successfully", "filename": safe_name})
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# 그래프 요약 정보 API
 @app.get("/graph/overview/")
-async def get_graph_overview(filename: str):
-    try:
-        file_location = UPLOAD_DIR / filename
-        if not file_location.exists():
-            raise HTTPException(status_code=404, detail="File not found")
+def get_graph_overview(filename: str, request: Request):
+    session_id = _get_session_id(request)
+    session = _ensure_graph_loaded(session_id, filename)
+    return JSONResponse(
+        content={
+            "message": "Graph overview computed successfully",
+            "filepath": "overview.json",
+            "overview": session["overview"],
+        }
+    )
 
-        # 파일 확장자에 따라 다른 그래프 로딩 함수 호출
-        if filename.endswith(".gexf") or filename.endswith(".gephi"):
-            graph = preprocess.load_gexf_to_graph(str(file_location))
-        elif filename.endswith(".gml"):
-            graph = preprocess.load_gml_to_graph(str(file_location))
-        elif filename.endswith(".graphml"):
-            graph = preprocess.load_graphml_to_graph(str(file_location))
-        elif filename.endswith(".adjlist"):
-            graph = preprocess.load_adjlist_to_graph(str(file_location))
-        elif filename.endswith(".edgelist"):
-            graph = preprocess.load_edgelist_to_graph(str(file_location))
-        elif filename.endswith(".net"):
-            graph = preprocess.load_pajek_to_graph(str(file_location))
-        elif filename.endswith(".yaml"):
-            graph = preprocess.load_yaml_to_graph(str(file_location))
-        elif filename.endswith(".graph6"):
-            graph = preprocess.load_graph6_to_graph(str(file_location))
-        elif filename.endswith(".sparse6"):
-            graph = preprocess.load_sparse6_to_graph(str(file_location))
-        elif filename.endswith(".gpickle"):
-            graph = preprocess.load_gpickle_to_graph(str(file_location))
-        elif filename.endswith(".json"):
-            graph = preprocess.load_json_to_graph(str(file_location))
-        elif filename.endswith(".xlsx") :
-            graph = preprocess.load_excel_to_graph(str(file_location))
-        elif filename.endswith(".csv") :
-            graph = preprocess.load_csv_to_graph(str(file_location))
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported file format. Supported formats are .gexf, .gml, .graphml, .adjlist, .edgelist, .net, .yaml, .graph6, .sparse6, .gpickle, and .json")
-
-        overview = preprocess.graph_overview(graph)
-
-        # JSON 파일로 저장
-        output_file = JSON_DIR / f"overview.json"
-        with open(output_file, "w") as f:
-            json.dump(overview, f, indent=4)
-
-        return JSONResponse(content={"message": "Graph overview saved successfully", "filepath": str(output_file)})
-    
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/graph/overview-json/")
-async def get_graph_overview_json():
-    if not OVERVIEW_FILE.exists():
-        raise HTTPException(status_code=404, detail="Overview file not found")
-    response = FileResponse(OVERVIEW_FILE, media_type="application/json")
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-    return response
-
+def get_graph_overview_json(request: Request):
+    session = _get_session(_get_session_id(request))
+    if session["overview"] is None:
+        raise HTTPException(status_code=404, detail="Overview data not found")
+    return JSONResponse(content=session["overview"], headers=NO_CACHE_HEADERS)
 
 
 @app.get("/graph/metric-file/")
-async def get_graph_metric_file():
-    if not METFILE.exists():
-        raise HTTPException(status_code=404, detail="Metric file not found")
-    response = FileResponse(METFILE, media_type="application/json")
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-    return response
+def get_graph_metric_file(request: Request):
+    session = _get_session(_get_session_id(request))
+    if session["metric"] is None:
+        raise HTTPException(status_code=404, detail="Metric data not found")
+    return JSONResponse(content=session["metric"], headers=NO_CACHE_HEADERS)
 
 
-
-
-# 그래프 노드 및 엣지 데이터 API
 @app.get("/graph/node-edge/")
-async def get_graph_node_edge(filename: str):
-    try:
-        file_location = UPLOAD_DIR / filename
-        if not file_location.exists():
-            raise HTTPException(status_code=404, detail="File not found")
+def get_graph_node_edge(filename: str, request: Request):
+    session_id = _get_session_id(request)
+    _ensure_graph_loaded(session_id, filename)
+    return JSONResponse(
+        content={"message": "Node edge data ready", "filepath": "node_edge.json"}
+    )
 
-        # 파일 확장자에 따라 다른 그래프 로딩 함수 호출
-        if filename.endswith(".gexf") or filename.endswith(".gephi"):
-            graph = preprocess.load_gexf_to_graph(str(file_location))
-        elif filename.endswith(".gml"):
-            graph = preprocess.load_gml_to_graph(str(file_location))
-        elif filename.endswith(".graphml"):
-            graph = preprocess.load_graphml_to_graph(str(file_location))
-        elif filename.endswith(".adjlist"):
-            graph = preprocess.load_adjlist_to_graph(str(file_location))
-        elif filename.endswith(".edgelist"):
-            graph = preprocess.load_edgelist_to_graph(str(file_location))
-        elif filename.endswith(".net"):
-            graph = preprocess.load_pajek_to_graph(str(file_location))
-        elif filename.endswith(".yaml"):
-            graph = preprocess.load_yaml_to_graph(str(file_location))
-        elif filename.endswith(".graph6"):
-            graph = preprocess.load_graph6_to_graph(str(file_location))
-        elif filename.endswith(".sparse6"):
-            graph = preprocess.load_sparse6_to_graph(str(file_location))
-        elif filename.endswith(".gpickle"):
-            graph = preprocess.load_gpickle_to_graph(str(file_location))
-        elif filename.endswith(".json"):
-            graph = preprocess.load_json_to_graph(str(file_location))
-        elif filename.endswith(".xlsx") :
-            graph = preprocess.load_excel_to_graph(str(file_location))
-        elif filename.endswith(".csv") :
-            graph = preprocess.load_csv_to_graph(str(file_location))
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported file format. Supported formats are .gexf, .gml, .graphml, .adjlist, .edgelist, .net, .yaml, .graph6, .sparse6, .gpickle, and .json")
-
-        node_edge_data = preprocess.graph_node_edge(graph)
-
-
-
-        output_file = JSON_DIR / f"node_edge.json"
-        with open(output_file, "w") as f:
-            json.dump(node_edge_data, f, indent=4)
-
-        return JSONResponse(content={"message": "Node edge data saved successfully", "filepath": str(output_file)})
-    
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/graph/node-edge-json/")
-async def get_graph_node_edge_json():
-    if not NODEFILE.exists():
-        raise HTTPException(status_code=404, detail="Node Edge file not found")
-    response = FileResponse(NODEFILE, media_type="application/json")
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
-    return response
+def get_graph_node_edge_json(request: Request):
+    session = _get_session(_get_session_id(request))
+    if session["node_edge"] is None:
+        raise HTTPException(status_code=404, detail="Node Edge data not found")
+    return JSONResponse(content=session["node_edge"], headers=NO_CACHE_HEADERS)
 
 
-    
 @app.get("/graph/adjacency-init/")
-async def get_graph_adjacency_json(filename: str):
+def get_graph_adjacency_json(filename: str, request: Request):
     try:
-        file_location = UPLOAD_DIR / filename
-        if not file_location.exists():
-            raise HTTPException(status_code=404, detail="File not found")
-
-        # 파일 확장자에 따라 다른 그래프 로딩 함수 호출
-        if filename.endswith(".gexf") or filename.endswith(".gephi"):
-            graph = preprocess.load_gexf_to_graph(str(file_location))
-        elif filename.endswith(".gml"):
-            graph = preprocess.load_gml_to_graph(str(file_location))
-        elif filename.endswith(".graphml"):
-            graph = preprocess.load_graphml_to_graph(str(file_location))
-        elif filename.endswith(".adjlist"):
-            graph = preprocess.load_adjlist_to_graph(str(file_location))
-        elif filename.endswith(".edgelist"):
-            graph = preprocess.load_edgelist_to_graph(str(file_location))
-        elif filename.endswith(".net"):
-            graph = preprocess.load_pajek_to_graph(str(file_location))
-        elif filename.endswith(".yaml"):
-            graph = preprocess.load_yaml_to_graph(str(file_location))
-        elif filename.endswith(".graph6"):
-            graph = preprocess.load_graph6_to_graph(str(file_location))
-        elif filename.endswith(".sparse6"):
-            graph = preprocess.load_sparse6_to_graph(str(file_location))
-        elif filename.endswith(".gpickle"):
-            graph = preprocess.load_gpickle_to_graph(str(file_location))
-        elif filename.endswith(".json"):
-            graph = preprocess.load_json_to_graph(str(file_location))
-        elif filename.endswith(".xlsx") :
-            graph = preprocess.load_excel_to_graph(str(file_location))
-        elif filename.endswith(".csv") :
-            graph = preprocess.load_csv_to_graph(str(file_location))
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported file format. Supported formats are .gexf, .gml, .graphml, .adjlist, .edgelist, .net, .yaml, .graph6, .sparse6, .gpickle, and .json")
-
+        session_id = _get_session_id(request)
+        session = _ensure_graph_loaded(session_id, filename)
+        graph = session["graph"]
         cp_index = np.zeros(graph.number_of_nodes())
-
         graph_json = preprocess.graph_adjacency(G=graph, cp_index=cp_index)
-
         return JSONResponse(content=graph_json)
-
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/graph/adjacency-update/")
-async def get_graph_adjacency_update(request: dict):
-    try:
-        graph_data = request.get('graphData')  # 'graphData' 부분을 딕셔너리로 파싱
-        threshold = request.get('threshold')  # 'threshold'도 마찬가지로 가져옴
 
+@app.post("/graph/adjacency-update/")
+def get_graph_adjacency_update(request_body: dict):
+    try:
+        graph_data = request_body.get("graphData")
+        threshold = request_body.get("threshold")
         if not graph_data or threshold is None:
             raise ValueError("Invalid input data")
 
-        # networkx 그래프 생성
-        G = nx.Graph()
-        core_index = []
-
-        for node in graph_data['nodes']:
-            G.add_node(
-                node['id'],
-                label=node['label'],
-                degree=node['degree'],
-                degree_centrality=node['degree_centrality'],
-                betweenness_centrality=node['betweenness_centrality'],
-                closeness_centrality=node['closeness_centrality'],
-                eigenvector_centrality=node['eigenvector_centrality'],
-                core_periphery=node['core_periphery'],
-                attributes=node['attributes'],
-                pos=(node['x'], node['y'])  # 노드의 좌표 추가
-            )
-            core_index.append(node['core_periphery'])
-
-        # 엣지 추가
-        for edge in graph_data['edges']:
-            G.add_edge(
-                edge['source'],
-                edge['target'],
-                weight=edge['weight'],
-                attributes=edge['attributes']
-            )
-
-        # 그래프를 numpy 배열로 변환
-        A = nx.to_numpy_array(G)
-        n = A.shape[0]
-        # 특정 전처리 함수 호출, 수정해야 할 수 있음
-        graph_json = preprocess.graph_adjacency(G=G, cp_index=core_index, threshold=threshold)
-
-        # JSON으로 응답 반환
+        G, core_index = _build_nx_graph_from_payload(graph_data)
+        graph_json = preprocess.graph_adjacency(G=G, cp_index=core_index, threshold=float(threshold))
         return JSONResponse(content=graph_json)
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/graph/centrality_box/")
-async def get_centrality_box(request: dict):
+def get_centrality_box(request_body: dict):
     try:
-        # Assuming `graph_data` and `threshold` are already available from request
-        graph_data = request.get('graphData')  # 'graphData' 부분을 딕셔너리로 파싱
-        threshold = request.get('threshold')  # 'threshold'도 마찬가지로 가져옴
-
+        graph_data = request_body.get("graphData")
+        threshold = request_body.get("threshold")
         if not graph_data or threshold is None:
             raise ValueError("Invalid input data")
 
-        # Create networkx graph
-        G = nx.Graph()
-
-        # Separate core and periphery lists
-        core_nodes = []
-        periphery_nodes = []
-
-        # Add nodes to the graph
-        for node in graph_data['nodes']:
-            G.add_node(
-                node['id'],
-                label=node['label'],
-                degree=node['degree'],
-                degree_centrality=node['degree_centrality'],
-                betweenness_centrality=node['betweenness_centrality'],
-                closeness_centrality=node['closeness_centrality'],
-                eigenvector_centrality=node['eigenvector_centrality'],
-                core_periphery=node['core_periphery'],
-                core_periphery_score=node['core_periphery_score'],
-                attributes=node['attributes'],
-                pos=(node['x'], node['y'])  # Adding node coordinates
-            )
-
-            # Separate nodes into core and periphery groups based on the threshold
-            if node['core_periphery'] >= threshold:
-                core_nodes.append(node)
-            else:
-                periphery_nodes.append(node)
-
-        # Add edges to the graph
-        for edge in graph_data['edges']:
-            G.add_edge(
-                edge['source'],
-                edge['target'],
-                weight=edge['weight'],
-                attributes=edge['attributes']
-            )
+        thr = float(threshold)
+        core_nodes = [n for n in graph_data["nodes"] if float(n.get("core_periphery", 0.0)) >= thr]
+        periphery_nodes = [n for n in graph_data["nodes"] if float(n.get("core_periphery", 0.0)) < thr]
 
         graph_json = preprocess.create_core_periphery_boxplots(core_nodes, periphery_nodes)
-
-        # JSON으로 응답 반환
         return JSONResponse(content=graph_json)
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/graph/algorithm")
-async def apply_algorithm(
+def apply_algorithm(
     filename: str,
     method: str,
-    parameters: Optional[str] = None  # parameters는 선택적 파라미터로 설정
+    request: Request,
+    parameters: Optional[str] = None,
 ):
     try:
-        # parameters가 존재할 경우 JSON 문자열을 딕셔너리로 변환
-        if parameters:
-            parameters_dict = json.loads(parameters)
-            stored_parameters[filename] = parameters_dict
-        else:
-            parameters_dict = {}
+        session_id = _get_session_id(request)
+        safe_name = _safe_filename(filename)
+        session = _ensure_graph_loaded(session_id, safe_name)
 
-        # 파일 위치 확인 및 처리
-        file_location = UPLOAD_DIR / filename
-        if not file_location.exists():
-            raise HTTPException(status_code=404, detail="File not found")
+        parameters_dict = json.loads(parameters) if parameters else {}
+        session["parameters"][safe_name] = parameters_dict
 
-        # 파일 확장자에 따라 다른 그래프 로딩 함수 호출
-
-        # 파일 확장자에 따라 다른 그래프 로딩 함수 호출
-        if filename.endswith(".gexf") or filename.endswith(".gephi"):
-            graph = preprocess.load_gexf_to_graph(str(file_location))
-        elif filename.endswith(".gml"):
-            graph = preprocess.load_gml_to_graph(str(file_location))
-        elif filename.endswith(".graphml"):
-            graph = preprocess.load_graphml_to_graph(str(file_location))
-        elif filename.endswith(".adjlist"):
-            graph = preprocess.load_adjlist_to_graph(str(file_location))
-        elif filename.endswith(".edgelist"):
-            graph = preprocess.load_edgelist_to_graph(str(file_location))
-        elif filename.endswith(".net"):
-            graph = preprocess.load_pajek_to_graph(str(file_location))
-        elif filename.endswith(".yaml"):
-            graph = preprocess.load_yaml_to_graph(str(file_location))
-        elif filename.endswith(".graph6"):
-            graph = preprocess.load_graph6_to_graph(str(file_location))
-        elif filename.endswith(".sparse6"):
-            graph = preprocess.load_sparse6_to_graph(str(file_location))
-        elif filename.endswith(".gpickle"):
-            graph = preprocess.load_gpickle_to_graph(str(file_location))
-        elif filename.endswith(".json"):
-            graph = preprocess.load_json_to_graph(str(file_location))
-        elif filename.endswith(".xlsx") :
-            graph = preprocess.load_excel_to_graph(str(file_location))
-        elif filename.endswith(".csv") :
-            graph = preprocess.load_csv_to_graph(str(file_location))
-        else:
-            raise HTTPException(status_code=400, detail="Unsupported file format. Supported formats are .gexf, .gml, .graphml, .adjlist, .edgelist, .net, .yaml, .graph6, .sparse6, .gpickle, and .json")
-        
-        if isinstance(graph, nx.MultiGraph) or isinstance(graph, nx.MultiDiGraph):
-            graph = nx.Graph(graph)  # 멀티그래프를 단순 그래프로 변환
-
-        if graph.is_directed():
-            graph = graph.to_undirected()  # 방향 그래프를 무방향 그래프로 변환
-
-        graph.remove_edges_from(nx.selfloop_edges(graph))
+        graph = session["graph"]
+        base_node_edge = session["base_node_edge"]
         A = nx.to_numpy_array(graph)
         n = A.shape[0]
-        # 선택한 메소드에 따른 처리
+
         if method == "BE":
             model = Borgatti_Everett(graph, A, n)
-            try:
-                n_iterations = int(parameters_dict['n_iter'])
-            except:
-                n_iterations = 1000
-            cp_index, cp_metric, cp_cluster = model.fit(n_iterations)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=cp_index)
-            metric = {"rho": cp_metric}
+            n_iterations = int(parameters_dict.get("n_iter") or 1000)
+            cp_index, cp_metric, _ = model.fit(n_iterations)
+            node_edge_data = preprocess.apply_cp_to_node_edge(base_node_edge, cp_index=cp_index)
+            metric = {"rho": float(cp_metric)}
+
         elif method == "Brusco":
             model = Brusco(graph, A, n)
-            try:
-                n_iterations = int(parameters_dict['n_iter'])
-            except:
-                n_iterations = 1000
-            cp_index, cp_metric, cp_cluster = model.fit(n_iterations)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=cp_index)
+            n_iterations = int(parameters_dict.get("n_iter") or 1000)
+            cp_index, cp_metric, _ = model.fit(n_iterations)
+            node_edge_data = preprocess.apply_cp_to_node_edge(base_node_edge, cp_index=cp_index)
             metric = {"Z": int(cp_metric)}
 
         elif method == "Holme":
             model = Holme(graph)
-            try:
-                n_iterations = int(parameters_dict['n_iter'])
-            except:
-                n_iterations = 100
+            n_iterations = int(parameters_dict.get("n_iter") or 100)
             cp_metric, core_indices, core_centrality = model.holme_metric(graph, n_iterations)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=core_indices)
-            metric = {"C_cp": cp_metric, "Core_Centrality": core_centrality}
+            node_edge_data = preprocess.apply_cp_to_node_edge(base_node_edge, cp_index=core_indices)
+            metric = {"C_cp": float(cp_metric), "Core_Centrality": float(core_centrality)}
 
         elif method == "Lip":
             model = Lip(graph, A)
             z_influence, core_indices, z = model.calculate()
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=core_indices, cp_node_metric=z_influence)
-            print(core_indices)
-            print(z)
+            node_edge_data = preprocess.apply_cp_to_node_edge(
+                base_node_edge, cp_index=core_indices, cp_node_metric=z_influence
+            )
             metric = {"Z": int(z)}
 
         elif method == "LLC":
             model = Low_Rank_Core(graph)
-            try:
-                beta = float(parameters_dict['beta'])
-            except:
-                beta = None
+            beta_raw = parameters_dict.get("beta")
+            beta = float(beta_raw) if beta_raw not in (None, "") else None
             scores, core_indices, q = model.low_rank_core(beta=beta)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=core_indices, cp_node_metric=scores)
-            metric = {"Q": q}
+            node_edge_data = preprocess.apply_cp_to_node_edge(
+                base_node_edge, cp_index=core_indices, cp_node_metric=scores
+            )
+            metric = {"Q": float(q)}
 
         elif method == "Minre":
             model = Minre(graph, A)
-            try:
-                n_iterations = int(parameters_dict['n_iter'])
-            except:
-                n_iterations = 10000
-            w, indices, PRE = model.minres(max_iter=n_iterations)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=w, cp_node_metric=w)
-            metric = {"PRE": PRE}
+            n_iterations = int(parameters_dict.get("n_iter") or 10000)
+            w, _, PRE = model.minres(max_iter=n_iterations)
+            node_edge_data = preprocess.apply_cp_to_node_edge(base_node_edge, cp_index=w, cp_node_metric=w)
+            metric = {"PRE": float(PRE)}
 
         elif method == "Rombach":
             model = Rombach(graph, A)
-            try:
-                n_iterations = int(parameters_dict['n_iter'])
-            except:
-                n_iterations = 10000
-            best_order, core_scores_optimized, result, R_gamma = model.optimize(step=n_iterations)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=core_scores_optimized, cp_node_metric=core_scores_optimized)
-            metric = {"R_gamma": R_gamma}
+            n_iterations = int(parameters_dict.get("n_iter") or 10000)
+            _, core_scores_optimized, _, R_gamma = model.optimize(step=n_iterations)
+            node_edge_data = preprocess.apply_cp_to_node_edge(
+                base_node_edge, cp_index=core_scores_optimized, cp_node_metric=core_scores_optimized
+            )
+            metric = {"R_gamma": float(R_gamma)}
 
         elif method == "Silva":
             model = Silva(graph)
-            try:
-                threshold = float(parameters_dict['threshold'])
-            except:
-                threshold = 0.9
-            cc, core_indices, capcity_order, cumulative_capacity = model.silva_core_coefficient(graph, threshold)
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=core_indices)
-            metric = {"cc": cc}
-
+            threshold = float(parameters_dict.get("threshold") or 0.9)
+            cc, core_indices, _, _ = model.silva_core_coefficient(graph, threshold)
+            node_edge_data = preprocess.apply_cp_to_node_edge(base_node_edge, cp_index=core_indices)
+            metric = {"cc": float(cc)}
 
         elif method == "Rossa":
             model = Rossa(graph)
             alpha = model.get_alpha()
             cp_centralization = model.get_cp_centralization()
-            node_edge_data = preprocess.graph_node_edge(graph, cp_index=alpha, cp_node_metric=alpha)
-            metric = {"cp_centrality": cp_centralization}
-
-
-        elif method == "KM_Config":
-            model = KM_Config(graph)
-
-
-        elif method == "KM_ER":
-            model = KM_ER(graph)
-
-
-        elif method == "ICPA":
-            model = ICPA(graph)
+            node_edge_data = preprocess.apply_cp_to_node_edge(base_node_edge, cp_index=alpha, cp_node_metric=alpha)
+            metric = {"cp_centrality": float(cp_centralization)}
 
         else:
-            raise HTTPException(status_code=400, detail="Invalid method")
+            raise HTTPException(status_code=400, detail=f"Invalid method: {method}")
 
-        # 노드 및 엣지 데이터 처리 후 파일로 저장
-        output_file = JSON_DIR / f"node_edge.json"
-        metric_file = JSON_DIR / f"metric.json"
-        with open(output_file, "w") as f:
-            json.dump(node_edge_data, f, indent=4)
-
-        with open(metric_file, "w") as f:
-            json.dump(metric, f, indent=4)
-        
-        return {"message": "Algorithm applied successfully", "filepath": str(output_file)}
-
-    
+        session["node_edge"] = node_edge_data
+        session["metric"] = metric
+        return {"message": "Algorithm applied successfully", "filepath": "node_edge.json", "metric": metric}
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"Error: {e}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
-    
 
 
-# GEXF 파일 업로드 및 분석 처리
 @app.post("/uploadCurrent/")
-async def upload_graph(data: GraphWithMethod):
+def upload_graph(data: GraphWithMethod, request: Request):
     try:
+        session = _get_session(_get_session_id(request))
         graphData = data.graphData
         method = data.method
-                # networkx 그래프 생성
-        G = nx.Graph()
-        core_indices = graphData.core_indices
-        for node in graphData.nodes:
-            G.add_node(
-                node.id,
-                label=node.label,
-                degree=node.degree,
-                degree_centrality=node.degree_centrality,
-                betweenness_centrality=node.betweenness_centrality,
-                closeness_centrality=node.closeness_centrality,
-                eigenvector_centrality=node.eigenvector_centrality,
-                core_periphery=node.core_periphery,
-                core_periphery_score=node.core_periphery_score,
-                attributes=node.attributes,
-                pos=(node.x, node.y)  # 노드의 좌표 추가
-            )
 
-        # 엣지 추가
-        for edge in graphData.edges:
-            G.add_edge(
-                edge.source,
-                edge.target,
-                weight=edge.weight,
-                attributes=edge.attributes
-            )
+        payload_dict = graphData.model_dump()
+        G, _ = _build_nx_graph_from_payload(payload_dict, include_cp_score=True)
+        core_indices = graphData.core_indices
         A = nx.to_numpy_array(G)
         n = A.shape[0]
 
-        # 선택한 메소드에 따른 처리
         if method == "BE":
-
             model = Borgatti_Everett(G, A, n)
             rho = model.borgatti_everett_correlation(core_indices)
-            metric = {"rho": rho}
+            metric = {"rho": float(rho)}
 
         elif method == "Brusco":
             model = Brusco(G, A, n)
@@ -630,63 +480,54 @@ async def upload_graph(data: GraphWithMethod):
         elif method == "Holme":
             model = Holme(G)
             nodes = list(G.nodes())
-            core_nodes = []
-            for i in core_indices:
-                core_nodes.append(nodes[i])
-
+            core_nodes = [nodes[i] for i in core_indices if 0 <= i < len(nodes)]
             c_cp, core_centrality = model.holme_refresh(G, core_nodes)
-            metric = {"C_cp": c_cp, "Core_Centrality": core_centrality}
+            metric = {"C_cp": float(c_cp), "Core_Centrality": float(core_centrality)}
 
         elif method == "Lip":
             model = Lip(G, A)
-            print(core_indices)
             z = model.brusco_metric(core_indices)
             metric = {"Z": int(z)}
 
         elif method == "LLC":
-            try :
-                beta = float(stored_parameters[list(stored_parameters.keys())[0]]['beta'])
-            except:
-                beta = None
+            active_name = session.get("filename")
+            params = session["parameters"].get(active_name, {}) if active_name else {}
+            beta_raw = params.get("beta")
+            beta = float(beta_raw) if beta_raw not in (None, "") else None
             model = Low_Rank_Core(G)
             q = model.low_rank_core_refresh(core_indices, beta=beta)
-            metric = {"Q": q}
+            metric = {"Q": float(q)}
 
         elif method == "Minre":
-            model = Minre(G)
+            model = Minre(G, A)
+            w = np.array([float(node.core_periphery or 0.0) for node in graphData.nodes], dtype=float)
+            metric = {"PRE": float(model.calculate_pre(A, w))}
 
         elif method == "Rombach":
-            model = Rombach(G)
+            model = Rombach(G, A)
+            c_vec = np.array([float(node.core_periphery or 0.0) for node in graphData.nodes], dtype=float)
+            metric = {"R_gamma": float(model.calculate_core_quality(A, c_vec))}
 
         elif method == "Silva":
-            model = Silva(G)
+            n_nodes = len(graphData.nodes)
+            metric = {"cc": float(len(core_indices) / n_nodes) if n_nodes > 0 else 0.0}
 
         elif method == "Rossa":
             model = Rossa(G)
-            alpha = model.get_alpha()
             cp_centralization = model.get_cp_centralization()
-            node_edge_data = preprocess.graph_node_edge(G, cp_index=alpha)
-            metric = {"cp_centrality": cp_centralization}
-
-
-        elif method == "KM_Config":
-            model = KM_Config(G)
-
-
-        elif method == "KM_ER":
-            model = KM_ER(G)
-
-
-        elif method == "ICPA":
-            model = ICPA(G)
+            metric = {"cp_centrality": float(cp_centralization)}
 
         else:
-            raise HTTPException(status_code=400, detail="Invalid method")
+            raise HTTPException(status_code=400, detail=f"Invalid method: {method}")
 
-
-
-        # 처리된 후 성공 메시지를 반환
+        session["metric"] = metric
         return {"message": "Metric Refreshed.", "metric": metric}
-
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+FRONTEND_BUILD_DIR = APP_DIR.parent / "cp-exp" / "build"
+if FRONTEND_BUILD_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_BUILD_DIR), html=True), name="frontend")

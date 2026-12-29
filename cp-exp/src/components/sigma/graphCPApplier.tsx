@@ -5,6 +5,7 @@ import { Dataset, NodeData, EdgeData } from "../../types";
 import { getHSLColor } from "../sub/colorUtils";
 import axios from "axios";
 import { createGraphData } from "../sub/metricService"; // metricService 가져오기
+import { API_BASE_URL } from "../../config";
 
 interface GraphDataControllerProps {
   isMethodChanged: boolean;
@@ -32,7 +33,7 @@ const GraphCPApplier: FC<PropsWithChildren<GraphDataControllerProps>> = ({
   const applyMethod = async () => {
     try {
       const res = await axios.get(
-        "http://localhost:8000/graph/node-edge-json/"
+        `${API_BASE_URL}/graph/node-edge-json/`
       );
       const dataset: Dataset = res.data;
 
