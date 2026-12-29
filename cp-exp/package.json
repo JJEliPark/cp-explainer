@@ -2,6 +2,7 @@
   "name": "cp-exp",
   "version": "0.1.0",
   "private": true,
+  "proxy": "http://localhost:8000",
   "dependencies": {
     "@react-sigma/core": "^4.0.3",
     "@react-sigma/layout-forceatlas2": "^4.0.3",
